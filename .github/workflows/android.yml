@@ -1,0 +1,53 @@
+name: Zbuduj APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Zależności
+        run: npm ci
+
+      - name: Synchronizacja Capacitor
+        run: npx cap sync android
+
+      - name: Budowanie APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../Notatnik.apk
+          ls -la ../Notatnik.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Notatnik-apk
+          path: Notatnik.apk
+
+      - name: Wydanie do pobrania
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "android-1.0.${{ github.run_number }}" Notatnik.apk \
+            --title "Notatnik Android 1.0.${{ github.run_number }}" \
+            --notes "Plik APK do instalacji na Androidzie (zezwól na instalację z nieznanych źródeł)."
