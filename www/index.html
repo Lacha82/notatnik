@@ -223,7 +223,7 @@
         <div id="ai-fields">
           <label>Klucz API<input id="ai-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="wklej klucz"></label>
           <p class="hint" id="ai-keyhint"></p>
-          <label id="ai-base-l">Adres API <small>(np. https://api.mistral.ai/v1)</small><input id="ai-base" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></label>
+          <label id="ai-base-l">Adres API <small>(np. https://api.venice.ai/api/v1)</small><input id="ai-base" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></label>
           <label>Model<input id="ai-model" list="ai-models" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="ai-models"></datalist></label>
           <label class="chk"><input type="checkbox" id="ai-auto"> Używaj AI przy każdym protokole</label>
           <label class="chk" id="ai-audio-l"><input type="checkbox" id="ai-audio"> Wysyłaj nagranie, żeby rozpoznać mówców po głosie</label>
@@ -257,6 +257,11 @@
 <!-- Arkusz akcji i dialogi -->
 <div class="sheet-bg" id="sheet-bg" hidden>
   <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+</div>
+<div class="pdfview" id="pdfview" hidden>
+  <header class="bar"><button class="txt" id="pv-close">Zamknij</button><b id="pv-title"></b><span id="pv-pages" class="pv-pages"></span></header>
+  <div class="pv-scroll" id="pv-scroll"></div>
+  <div class="pv-actions"><button class="pill" id="pv-edit">Popraw</button><button class="pill primary" id="pv-save">Zapisz / Udostępnij</button></div>
 </div>
 <div class="toast" id="toast" hidden></div>
 <div class="busy" id="busy" hidden><div class="busy-box"><div class="spin"></div><p id="busy-text">Proszę czekać…</p></div></div>

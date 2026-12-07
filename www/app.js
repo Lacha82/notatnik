@@ -1,6 +1,6 @@
 /* Notatnik – notatki głosowe, skaner, PDF i protokoły. Wszystko zapisane lokalnie (IndexedDB). */
 {
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1044,7 +1044,7 @@ function aiHttpError(status, txt) {
 }
 function aiJson(text) {
   if (!text) throw new Error('pusta odpowiedź');
-  const t = text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+  const t = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '').trim();
   try { return JSON.parse(t); } catch {}
   const a = t.indexOf('{'), b = t.lastIndexOf('}');
   if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
@@ -1063,12 +1063,13 @@ async function aiCallAnthropic(prompt) {
   if (r.stop_reason === 'refusal') throw new Error('model odmówił analizy tej treści');
   return (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
 }
-async function aiCallOpenAI(prompt, base) {
-  const url = base.replace(/\/+$/, '') + '/chat/completions';
-  const r = await aiFetch(url, { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ai.key.trim() }, {
-    model: aiModel(), response_format: { type: 'json_object' },
-    messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }]
-  });
+async function aiCallOpenAI(prompt, base, official) {
+  const url = base.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '') + '/chat/completions';
+  const body = { model: aiModel(), messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }] };
+  // Inne serwisy (np. Venice) nie zawsze znają json_object – tam wystarcza polecenie w treści
+  if (official) body.response_format = { type: 'json_object' };
+  if (/venice\.ai/i.test(url)) body.venice_parameters = { include_venice_system_prompt: false, strip_thinking_response: true };
+  const r = await aiFetch(url, { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ai.key.trim() }, body);
   return r.choices?.[0]?.message?.content || '';
 }
 async function aiCallGemini(prompt, audio) {
@@ -1099,7 +1100,7 @@ async function aiAnalyze(list, p) {
   const prompt = aiPrompt(list, p, !!audio);
   const text = ai.provider === 'anthropic' ? await aiCallAnthropic(prompt)
     : ai.provider === 'gemini' ? await aiCallGemini(prompt, audio)
-    : await aiCallOpenAI(prompt, ai.provider === 'openai' ? 'https://api.openai.com/v1' : ai.base.trim());
+    : ai.provider === 'openai' ? await aiCallOpenAI(prompt, 'https://api.openai.com/v1', true) : await aiCallOpenAI(prompt, ai.base, false);
   return { data: aiJson(text), usedAudio: !!audio, audioNote };
 }
 
@@ -1348,7 +1349,7 @@ function pdfProtocolDoc(p, doc) {
   section('Uwagi', p.notes, false);
   if (p.sign) {
     const ppl = lines(p.people); const signers = ppl.length ? ppl.slice(0, 8) : [p.author || 'Sporządził(a)'];
-    w.space(8); w.need(28); w.text('Podpisy', { size: 12, bold: true, gap: 6 });
+    w.space(8); w.need(50); w.text('Podpisy', { size: 12, bold: true, gap: 6 });
     const colW = (w.W - 10) / 2;
     for (let i = 0; i < signers.length; i += 2) {
       w.need(22); w.space(12);
@@ -1369,7 +1370,52 @@ async function deliverPdf(blobOrPromise, name) {
 }
 function deliverFile(blob, filename, isPdf = false, onEdit = null) {
   const file = new File([blob], filename, { type: blob.type || (isPdf ? 'application/pdf' : 'application/octet-stream') });
+  if (isPdf) return previewPdf(file, onEdit);
   shareSheet([file], filename, onEdit);
+}
+
+/* ---------- podgląd PDF przed zapisem (pdf.js) ---------- */
+let pdfjsLib = null;
+async function loadPdfJs() {
+  if (pdfjsLib) return pdfjsLib;
+  const base = new URL('vendor/pdfjs/', location.href).href;
+  pdfjsLib = await import(base + 'pdf.min.js');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+  return pdfjsLib;
+}
+let pvTask = null;
+function closePreview() { $('#pdfview').hidden = true; $('#pv-scroll').innerHTML = ''; try { pvTask?.destroy(); } catch {} pvTask = null; }
+async function previewPdf(file, onEdit) {
+  let doc;
+  busy(true, 'Przygotowuję podgląd…');
+  try {
+    const lib = await loadPdfJs();
+    pvTask = lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
+    doc = await pvTask.promise;
+  } catch (e) {
+    console.error(e); busy(false);
+    return shareSheet([file], file.name, onEdit); // bez podglądu, gdy urządzenie go nie obsłuży
+  }
+  const box = $('#pv-scroll'); box.innerHTML = '';
+  $('#pv-title').textContent = file.name.replace(/\.pdf$/i, '');
+  $('#pv-pages').textContent = doc.numPages === 1 ? '1 strona' : doc.numPages + (doc.numPages < 5 ? ' strony' : ' stron');
+  $('#pv-edit').hidden = !onEdit;
+  $('#pv-close').onclick = closePreview;
+  $('#pv-save').onclick = () => { closePreview(); shareSheet([file], file.name); };
+  $('#pv-edit').onclick = () => { closePreview(); onEdit && onEdit(); };
+  $('#pdfview').hidden = false; box.scrollTop = 0;
+  busy(false);
+  const width = Math.min(box.clientWidth - 24, 760) * Math.min(devicePixelRatio || 1, 2.5);
+  for (let i = 1; i <= doc.numPages; i++) {
+    if ($('#pdfview').hidden) break;
+    try {
+      const page = await doc.getPage(i);
+      const vp0 = page.getViewport({ scale: 1 }), viewport = page.getViewport({ scale: width / vp0.width });
+      const cv = document.createElement('canvas'); cv.width = Math.floor(viewport.width); cv.height = Math.floor(viewport.height);
+      box.appendChild(cv);
+      await page.render({ canvas: cv, viewport }).promise;
+    } catch (e) { console.error(e); }
+  }
 }
 async function nativeShare(files, title) {
   const { Filesystem, Share } = CAP.Plugins;
@@ -1443,7 +1489,8 @@ function renderAi() {
   $('#ai-base-l').hidden = ai.provider !== 'custom';
   $('#ai-model').value = ai.model;
   $('#ai-model').placeholder = P.model || 'nazwa modelu';
-  $('#ai-models').innerHTML = P.models.map(m => `<option value="${esc(m)}">`).join('');
+  const sugg = ai.provider === 'custom' && /venice\.ai/i.test(ai.base) ? ['venice-uncensored-1-2', 'zai-org-glm-5-1'] : P.models;
+  $('#ai-models').innerHTML = sugg.map(m => `<option value="${esc(m)}">`).join('');
   $('#ai-auto').checked = !!ai.auto;
   $('#ai-audio').checked = !!ai.audio;
   $('#ai-audio-l').hidden = !P.audio;
@@ -1452,6 +1499,7 @@ function renderAi() {
 $('#ai-provider').addEventListener('change', e => { if (ai.provider !== e.target.value) { ai.provider = e.target.value; ai.model = ''; ai.key = ''; } saveAi(); renderAi(); });
 $('#ai-key').addEventListener('input', e => { ai.key = e.target.value.trim(); saveAi(); });
 $('#ai-base').addEventListener('input', e => { ai.base = e.target.value.trim(); saveAi(); });
+$('#ai-base').addEventListener('change', () => renderAi());
 $('#ai-model').addEventListener('input', e => { ai.model = e.target.value.trim(); saveAi(); });
 $('#ai-auto').addEventListener('change', e => { ai.auto = e.target.checked; saveAi(); });
 $('#ai-audio').addEventListener('change', e => { ai.audio = e.target.checked; saveAi(); });
