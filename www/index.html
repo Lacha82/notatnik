@@ -188,10 +188,12 @@
       <label>Uczestnicy <small>(jedna osoba w wierszu)</small><textarea name="people" rows="3"></textarea></label>
       <label>Porządek / cel<textarea name="agenda" rows="3"></textarea></label>
       <label>Przebieg<textarea name="body" rows="8"></textarea></label>
+      <label>Kto co powiedział <small>(osoba: wypowiedź, jedna w wierszu)</small><textarea name="speakers" rows="5"></textarea></label>
       <label>Ustalenia <small>(jedno w wierszu)</small><textarea name="decisions" rows="4"></textarea></label>
       <label>Zadania <small>(zadanie – osoba – termin)</small><textarea name="tasks" rows="4"></textarea></label>
       <label>Uwagi<textarea name="notes" rows="2"></textarea></label>
       <label class="chk"><input type="checkbox" name="sign" checked> miejsca na podpisy w PDF</label>
+      <button type="button" class="pill" id="proto-ai" hidden>Przeanalizuj ponownie przez AI</button>
       <p class="hint" id="proto-src"></p>
     </form>
   </section>
@@ -208,6 +210,26 @@
       <label>Głos do czytania notatek<select id="set-voice"></select></label>
       <label class="slider">Tempo czytania <input type="range" id="set-rate" min="0.6" max="1.6" step="0.1" value="1"></label>
       <button class="pill" id="set-test">Posłuchaj próbki</button>
+      <div class="card ai-card">
+        <b>Asystent AI</b>
+        <p>AI układa protokół i rozpoznaje, kto co powiedział. Potrzebny jest Twój własny klucz API (płatny za użycie, zwykle grosze za protokół). Treść notatki, a przy Gemini także nagranie, jest wtedy wysyłana do wybranej firmy. Bez klucza protokoły dalej powstają same, prostszym sposobem.</p>
+        <label>Dostawca<select id="ai-provider">
+          <option value="">Wyłączony</option>
+          <option value="gemini">Gemini (Google) – rozumie też nagrania</option>
+          <option value="anthropic">Claude (Anthropic)</option>
+          <option value="openai">ChatGPT (OpenAI)</option>
+          <option value="custom">Inny, zgodny z OpenAI (własny adres)</option>
+        </select></label>
+        <div id="ai-fields">
+          <label>Klucz API<input id="ai-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="wklej klucz"></label>
+          <p class="hint" id="ai-keyhint"></p>
+          <label id="ai-base-l">Adres API <small>(np. https://api.mistral.ai/v1)</small><input id="ai-base" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></label>
+          <label>Model<input id="ai-model" list="ai-models" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="ai-models"></datalist></label>
+          <label class="chk"><input type="checkbox" id="ai-auto"> Używaj AI przy każdym protokole</label>
+          <label class="chk" id="ai-audio-l"><input type="checkbox" id="ai-audio"> Wysyłaj nagranie, żeby rozpoznać mówców po głosie</label>
+          <div class="row"><button class="pill" id="ai-test">Sprawdź połączenie</button></div>
+        </div>
+      </div>
       <div class="card">
         <b>Pamięć</b>
         <p id="storage-info">…</p>

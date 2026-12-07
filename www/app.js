@@ -1,6 +1,6 @@
 /* Notatnik – notatki głosowe, skaner, PDF i protokoły. Wszystko zapisane lokalnie (IndexedDB). */
 {
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -933,7 +933,7 @@ function buildProtocol(list) {
   const p = {
     id: uid(), kind: 'Protokół ze spotkania', title: '',
     date: localISODate(d), time: pad(d.getHours()) + ':' + pad(d.getMinutes()), place: '', author: settings.author || '',
-    people: '', agenda: '', body: '', decisions: '', tasks: '', notes: '', sign: true,
+    people: '', agenda: '', body: '', speakers: '', decisions: '', tasks: '', notes: '', sign: true,
     sources: list.map(n => n.id), created: Date.now(), updated: Date.now()
   };
   const dec = [], tasks = [], people = [], agenda = [], bodyParts = [];
@@ -985,11 +985,162 @@ function formatTasks(p) {
   }).join('\n');
 }
 
+/* ---------- Asystent AI (własny klucz API użytkownika) ---------- */
+const AI_PROVIDERS = {
+  anthropic: { name: 'Claude (Anthropic)', model: 'claude-opus-5-5', models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], keyUrl: 'https://platform.claude.com/settings/keys', audio: false },
+  openai: { name: 'ChatGPT (OpenAI)', model: 'gpt-6.2-sol', models: ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-astra'], keyUrl: 'https://platform.openai.com/api-keys', audio: false },
+  gemini: { name: 'Gemini (Google)', model: 'gemini-4-hydrogen', models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'], keyUrl: 'https://aistudio.google.com/api-keys', audio: true },
+  custom: { name: 'Inny (zgodny z OpenAI)', model: '', models: [], keyUrl: '', audio: false }
+};
+const ai = Object.assign({ provider: '', key: '', model: '', base: '', auto: true, audio: true }, JSON.parse(localStorage.getItem('notatnik-ai') || '{}'));
+const saveAi = () => localStorage.setItem('notatnik-ai', JSON.stringify(ai));
+const aiReady = () => !!(ai.provider && ai.key.trim() && (ai.provider !== 'custom' || (ai.base.trim() && ai.model.trim())));
+const aiModel = () => ai.model.trim() || AI_PROVIDERS[ai.provider]?.model || '';
+const AI_MAX_AUDIO = 14 * 1048576; // limit zapytania Gemini z nagraniem w treści to ok. 20 MB po zakodowaniu
+
+const AI_SYSTEM = `Jesteś protokolantem. Z notatek lub nagrania ze spotkania przygotuj rzeczowy protokół po polsku.
+Zasady:
+- Opieraj się wyłącznie na treści. Niczego nie dopisuj ani nie zgaduj.
+- "wypowiedzi": najważniejsze wypowiedzi w kolejności, w jakiej padły, streszczone w 1–2 zdaniach każda. Przypisz osobę, jeśli wynika to z treści (przedstawienie się, zwrócenie się po imieniu, kontekst) albo z głosu na nagraniu. Używaj nazwisk z listy uczestników, jeśli pasują. Gdy nie da się ustalić, kto mówi, użyj „Osoba 1”, „Osoba 2” itd. konsekwentnie dla tego samego głosu. Gdy to notatka jednej osoby, a nie zapis rozmowy, zostaw listę pustą.
+- "przebieg": zwięzły opis przebiegu spotkania w kilku akapitach.
+- "ustalenia": konkretne decyzje, każda jednym zdaniem.
+- "zadania": co, kto i do kiedy. Puste pole, jeśli nie podano.
+- "porzadek": tematy lub cel spotkania.
+- "uczestnicy": osoby, które brały udział, jeśli wynikają z treści.
+Zwróć wyłącznie obiekt JSON bez komentarza, w formacie:
+{"temat":"","porzadek":[""],"uczestnicy":[""],"przebieg":"","wypowiedzi":[{"osoba":"","tresc":""}],"ustalenia":[""],"zadania":[{"zadanie":"","osoba":"","termin":""}],"uwagi":""}`;
+
+function aiPrompt(list, p, withAudio) {
+  const parts = [`Data: ${plDate(p.date)}${p.time ? ', godz. ' + p.time : ''}`];
+  if (p.place) parts.push('Miejsce: ' + p.place);
+  if (p.author) parts.push('Prowadzący: ' + p.author);
+  if (p.people) parts.push('Uczestnicy: ' + p.people.split('\n').filter(Boolean).join(', '));
+  if (withAudio) parts.push('W załączniku jest nagranie spotkania. Rozpoznaj na nim mówców. Tekst poniżej to automatyczna transkrypcja, może mieć błędy.');
+  list.forEach((n, i) => parts.push(`\n--- Notatka ${i + 1}: ${noteTitle(n)} (${fmtAbs(n.created)}) ---\n${(n.text || '').trim() || '(brak tekstu)'}`));
+  return parts.join('\n');
+}
+
+async function aiFetch(url, headers, body) {
+  const json = JSON.stringify(body);
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers, body: json });
+  } catch (e) {
+    // Gdy WebView zablokuje zapytanie, spróbuj natywnym HTTP (Capacitor)
+    const H = CAP?.Plugins?.CapacitorHttp;
+    if (!H) throw new Error('Brak połączenia z internetem');
+    const r = await H.request({ url, method: 'POST', headers, data: body });
+    if (r.status >= 400) throw aiHttpError(r.status, typeof r.data === 'string' ? r.data : JSON.stringify(r.data));
+    return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+  }
+  const txt = await res.text();
+  if (!res.ok) throw aiHttpError(res.status, txt);
+  return JSON.parse(txt);
+}
+function aiHttpError(status, txt) {
+  let msg = ''; try { const j = JSON.parse(txt); msg = j.error?.message || j.message || ''; } catch {}
+  const why = status === 401 || status === 403 ? 'zły lub nieaktywny klucz API' : status === 429 ? 'przekroczony limit lub brak środków na koncie' : status === 404 ? 'nie ma takiego modelu' : 'błąd ' + status;
+  const e = new Error(why + (msg ? ` (${msg.slice(0, 140)})` : '')); e.status = status; return e;
+}
+function aiJson(text) {
+  if (!text) throw new Error('pusta odpowiedź');
+  const t = text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+  try { return JSON.parse(t); } catch {}
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
+  throw new Error('odpowiedź nie jest w formacie JSON');
+}
+
+async function aiCallAnthropic(prompt) {
+  const model = aiModel();
+  const headers = {
+    'content-type': 'application/json', 'x-api-key': ai.key.trim(), 'anthropic-version': '2026-10-21',
+    'anthropic-dangerous-direct-browser-access': 'true'
+  };
+  const body = { model, max_tokens: 16000, system: AI_SYSTEM, messages: [{ role: 'user', content: prompt }] };
+  if (/^claude-(opus-5-5|sonnet-5-5|opus-5)$/.test(model)) { headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; body.fallbacks = 'default'; }
+  const r = await aiFetch('https://api.anthropic.com/v1/messages', headers, body);
+  if (r.stop_reason === 'refusal') throw new Error('model odmówił analizy tej treści');
+  return (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+}
+async function aiCallOpenAI(prompt, base) {
+  const url = base.replace(/\/+$/, '') + '/chat/completions';
+  const r = await aiFetch(url, { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ai.key.trim() }, {
+    model: aiModel(), response_format: { type: 'json_object' },
+    messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }]
+  });
+  return r.choices?.[0]?.message?.content || '';
+}
+async function aiCallGemini(prompt, audio) {
+  const parts = [{ text: prompt }];
+  if (audio) parts.push({ inline_data: { mime_type: audio.type, data: audio.data } });
+  const r = await aiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiModel())}:generateContent`,
+    { 'Content-Type': 'application/json', 'x-goog-api-key': ai.key.trim() }, {
+      systemInstruction: { parts: [{ text: AI_SYSTEM }] },
+      contents: [{ role: 'user', parts }],
+      generationConfig: { responseMimeType: 'application/json' }
+    });
+  if (r.promptFeedback?.blockReason) throw new Error('model odmówił analizy tej treści');
+  return (r.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+}
+// m4a z iPhone'a / webm z przeglądarki → typ, który zna Gemini
+const aiAudioType = t => /webm/.test(t) ? 'audio/webm' : /ogg/.test(t) ? 'audio/ogg' : /mpeg|mp3/.test(t) ? 'audio/mp3' : /wav/.test(t) ? 'audio/wav' : 'audio/m4a';
+
+async function aiAnalyze(list, p) {
+  let audio = null, audioNote = '';
+  if (ai.provider === 'gemini' && ai.audio) {
+    const withAudio = list.filter(n => n.audio);
+    if (withAudio.length === 1) {
+      const blob = await DB.blob(withAudio[0].audio);
+      if (blob && blob.size <= AI_MAX_AUDIO) audio = { type: aiAudioType(blob.type || ''), data: (await blobToDataURL(blob)).split(',')[1] };
+      else if (blob) audioNote = 'Nagranie jest za długie, by wysłać je w całości – AI dostało sam tekst.';
+    } else if (withAudio.length > 1) audioNote = 'Kilka nagrań naraz – AI dostało sam tekst.';
+  }
+  const prompt = aiPrompt(list, p, !!audio);
+  const text = ai.provider === 'anthropic' ? await aiCallAnthropic(prompt)
+    : ai.provider === 'gemini' ? await aiCallGemini(prompt, audio)
+    : await aiCallOpenAI(prompt, ai.provider === 'openai' ? 'https://api.openai.com/v1' : ai.base.trim());
+  return { data: aiJson(text), usedAudio: !!audio, audioNote };
+}
+
+// Wynik AI → pola protokołu. Puste odpowiedzi nie nadpisują tego, co już jest.
+function aiApply(p, d) {
+  const arr = v => (Array.isArray(v) ? v : v ? [v] : []).map(x => typeof x === 'string' ? x.trim() : x).filter(Boolean);
+  const str = v => (typeof v === 'string' ? v : '').trim();
+  if (str(d.temat)) p.title = str(d.temat);
+  if (arr(d.porzadek).length) p.agenda = arr(d.porzadek).join('\n');
+  if (!p.people.trim() && arr(d.uczestnicy).length) p.people = arr(d.uczestnicy).join('\n');
+  if (str(d.przebieg)) p.body = str(d.przebieg);
+  const sp = arr(d.wypowiedzi).map(w => typeof w === 'string' ? w : [str(w.osoba), str(w.tresc)].filter(Boolean).join(': ')).filter(Boolean);
+  p.speakers = sp.join('\n');
+  if (arr(d.ustalenia).length) p.decisions = arr(d.ustalenia).join('\n');
+  const tk = arr(d.zadania).map(t => typeof t === 'string' ? t : [str(t.zadanie), str(t.osoba), str(t.termin)].join(' – ').replace(/( – )+$/, '')).filter(Boolean);
+  if (tk.length) { p.tasks = tk.join('\n'); delete p._raw; }
+  if (str(d.uwagi)) p.notes = str(d.uwagi);
+  p.ai = (AI_PROVIDERS[ai.provider]?.name || 'AI') + ' · ' + aiModel();
+  return p;
+}
+
+async function aiRun(list, p) {
+  busy(true, 'AI analizuje treść…');
+  try {
+    const r = await aiAnalyze(list, p);
+    aiApply(p, r.data);
+    if (r.audioNote) toast(r.audioNote, 4000);
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast('AI nie zadziałało: ' + (e.message || e) + '. Protokół zrobiłem prostym trybem.', 6000);
+    return false;
+  } finally { busy(false); }
+}
+
 /* ---------- protokół jednym dotknięciem ---------- */
 async function quickProtocol(list, fromRec = false) {
   if (!list.some(n => (n.text || '').trim())) return toast(fromRec ? 'Nagranie nie ma jeszcze tekstu – nie mogę zrobić protokołu' : 'Brak tekstu – podyktuj lub wpisz treść notatki');
   const p = buildProtocol(list);
   const last = JSON.parse(localStorage.getItem('notatnik-lastproto') || '{}');
+  let useAi = false;
   const v = await sheet(`<h3>${fromRec ? 'Protokół z nagrania' : 'Protokół'}</h3>
     <p>Uzupełnij tylko te trzy pola. Temat, przebieg, ustalenia i zadania ułożę sam z treści.</p>
     <div class="qp">
@@ -997,12 +1148,15 @@ async function quickProtocol(list, fromRec = false) {
       <label>Prowadzący<input id="qp-author" autocomplete="off"></label>
       <label>Uczestnicy <small>(po przecinku)</small><textarea id="qp-people" rows="3"></textarea></label>
     </div>
+    ${aiReady() ? `<label class="chk qp-ai"><input type="checkbox" id="qp-ai"> Analiza AI: kto co powiedział (${esc(AI_PROVIDERS[ai.provider].name)})</label>` : ''}
     <button class="opt go" id="qp-go">Utwórz protokół PDF</button>
     <button class="cancel" data-v="">${fromRec ? 'Nie teraz' : 'Anuluj'}</button>`, s => {
     s.querySelector('#qp-place').value = p.place || last.place || '';
     s.querySelector('#qp-author').value = p.author || last.author || '';
     s.querySelector('#qp-people').value = (p.people ? p.people.split('\n') : last.people || []).join(', ');
+    const aiBox = s.querySelector('#qp-ai'); if (aiBox) aiBox.checked = !!ai.auto;
     s.querySelector('#qp-go').addEventListener('click', () => {
+      useAi = !!aiBox?.checked;
       p.place = s.querySelector('#qp-place').value.trim();
       p.author = s.querySelector('#qp-author').value.trim();
       p.people = splitPeople(s.querySelector('#qp-people').value).join('\n');
@@ -1012,7 +1166,8 @@ async function quickProtocol(list, fromRec = false) {
   if (v !== 'go') return;
   localStorage.setItem('notatnik-lastproto', JSON.stringify({ place: p.place, author: p.author, people: p.people.split('\n').filter(Boolean) }));
   if (!settings.author && p.author) { settings.author = p.author; saveSettings(); }
-  formatTasks(p); delete p._raw;
+  if (useAi) await aiRun(list, p);
+  if (p._raw) formatTasks(p); delete p._raw;
   await DB.put('protocols', p);
   let blob; try { blob = await pdfProtocol(p); } catch (e) { console.error(e); return toast('Nie udało się utworzyć PDF'); }
   deliverFile(blob, safeName(p.title || p.kind) + '.pdf', true, () => editProtocolFromAnywhere(p));
@@ -1045,7 +1200,8 @@ async function openProtocol(p, isNew = false) {
   const f = $('#proto-form');
   for (const el of f.elements) { if (!el.name) continue; el.type === 'checkbox' ? el.checked = !!p[el.name] : el.value = p[el.name] ?? ''; }
   const n = p.sources?.length || 0;
-  $('#proto-src').textContent = n ? `Utworzono z ${n === 1 ? '1 notatki' : n + ' notatek'}. Ustalenia i zadania wykryto po słowach typu „ustalono”, „zadanie”, „termin” — sprawdź je przed wydrukiem.` : '';
+  $('#proto-src').textContent = !n ? '' : p.ai ? `Utworzono z ${n === 1 ? '1 notatki' : n + ' notatek'} przez ${p.ai}. Sprawdź przed wydrukiem, zwłaszcza kto co powiedział.` : `Utworzono z ${n === 1 ? '1 notatki' : n + ' notatek'}. Ustalenia i zadania wykryto po słowach typu „ustalono”, „zadanie”, „termin” — sprawdź je przed wydrukiem.`;
+  $('#proto-ai').hidden = !(n && aiReady());
   show('v-protocol');
   $('#proto-form').scrollTop = 0;
   if (isNew) { await DB.put('protocols', p); toast(n ? 'Protokół przygotowany – uzupełnij brakujące pola' : 'Nowy protokół'); }
@@ -1057,6 +1213,14 @@ function readProtocolForm() {
 async function saveProtocol() { if (!proto) return; readProtocolForm(); await DB.put('protocols', proto); }
 let protoT; $('#proto-form').addEventListener('input', () => { clearTimeout(protoT); protoT = setTimeout(saveProtocol, 500); });
 $('#proto-form').addEventListener('submit', e => e.preventDefault());
+$('#proto-ai').addEventListener('click', async () => {
+  if (!proto || !aiReady()) return;
+  await saveProtocol();
+  const list = (await Promise.all((proto.sources || []).map(id => DB.get('notes', id)))).filter(Boolean);
+  if (!list.some(n => (n.text || '').trim() || n.audio)) return toast('Notatki źródłowe zostały usunięte');
+  const p = { ...proto };
+  if (await aiRun(list, p)) { p.updated = Date.now(); await DB.put('protocols', p); await openProtocol(p); toast('Gotowe – protokół uzupełniony przez AI'); }
+});
 $('#proto-pdf').addEventListener('click', async () => { await saveProtocol(); await deliverPdf(pdfProtocol(proto), (proto.title || proto.kind)); });
 $('#proto-del').addEventListener('click', async () => {
   if (!await confirmDlg('Usunąć protokół?', 'Notatki źródłowe zostaną.')) return;
@@ -1157,6 +1321,11 @@ function pdfProtocolDoc(p, doc) {
   section('Uczestnicy', p.people, true);
   section('Porządek / cel', p.agenda, lines(p.agenda).length > 1);
   section('Przebieg', p.body, false);
+  const sp = lines(p.speakers);
+  if (sp.length) {
+    w.space(2); w.need(14); w.text('Kto co powiedział', { size: 12, bold: true, gap: 1.5 });
+    sp.forEach(l => { const m = l.match(/^([^:]{1,40}):\s*(.+)$/); w.text(m ? `${m[1]} – ${m[2]}` : l, { size: 11, gap: 0.8, indent: 2 }); });
+  }
   section('Ustalenia', p.decisions, true);
   const tl = lines(p.tasks);
   if (tl.length) {
@@ -1246,6 +1415,7 @@ async function renderSettings() {
   $('#ver').textContent = VERSION;
   $('#set-author').value = settings.author;
   $('#set-rate').value = settings.rate;
+  renderAi();
   const fill = () => {
     const vs = voices();
     $('#set-voice').innerHTML = vs.length ? vs.map(v => `<option value="${esc(v.voiceURI)}" ${v.voiceURI === settings.voice ? 'selected' : ''}>${esc(v.name)}</option>`).join('') : '<option value="">Domyślny głos systemu</option>';
@@ -1263,6 +1433,39 @@ async function renderSettings() {
   } catch { info = 'Brak informacji.'; }
   $('#storage-info').textContent = info;
 }
+function renderAi() {
+  const P = AI_PROVIDERS[ai.provider];
+  $('#ai-provider').value = ai.provider;
+  $('#ai-fields').hidden = !P;
+  if (!P) return;
+  $('#ai-key').value = ai.key;
+  $('#ai-base').value = ai.base;
+  $('#ai-base-l').hidden = ai.provider !== 'custom';
+  $('#ai-model').value = ai.model;
+  $('#ai-model').placeholder = P.model || 'nazwa modelu';
+  $('#ai-models').innerHTML = P.models.map(m => `<option value="${esc(m)}">`).join('');
+  $('#ai-auto').checked = !!ai.auto;
+  $('#ai-audio').checked = !!ai.audio;
+  $('#ai-audio-l').hidden = !P.audio;
+  $('#ai-keyhint').innerHTML = P.keyUrl ? `Klucz utworzysz na <a href="${esc(P.keyUrl)}" target="_blank" rel="noopener">${esc(new URL(P.keyUrl).host)}</a>. Zostaje tylko na tym telefonie i nie trafia do kopii zapasowej.` : 'Klucz zostaje tylko na tym telefonie i nie trafia do kopii zapasowej.';
+}
+$('#ai-provider').addEventListener('change', e => { if (ai.provider !== e.target.value) { ai.provider = e.target.value; ai.model = ''; ai.key = ''; } saveAi(); renderAi(); });
+$('#ai-key').addEventListener('input', e => { ai.key = e.target.value.trim(); saveAi(); });
+$('#ai-base').addEventListener('input', e => { ai.base = e.target.value.trim(); saveAi(); });
+$('#ai-model').addEventListener('input', e => { ai.model = e.target.value.trim(); saveAi(); });
+$('#ai-auto').addEventListener('change', e => { ai.auto = e.target.checked; saveAi(); });
+$('#ai-audio').addEventListener('change', e => { ai.audio = e.target.checked; saveAi(); });
+$('#ai-test').addEventListener('click', async () => {
+  if (!aiReady()) return toast(ai.provider === 'custom' ? 'Podaj klucz, adres API i model' : 'Najpierw wklej klucz API');
+  const note = { id: 'test', title: 'Test', created: Date.now(), text: 'Spotkanie zespołu. Anna: proponuję zamówić materiały w poniedziałek. Marek: zgoda, ja to zrobię do piątku. Ustalono, że budżet to 5000 zł.' };
+  const p = buildProtocol([note]); p.people = 'Anna\nMarek';
+  busy(true, 'Sprawdzam połączenie…');
+  try {
+    const r = await aiAnalyze([note], p); aiApply(p, r.data);
+    busy(false);
+    toast('Działa! ' + (p.speakers ? 'Rozpoznane wypowiedzi: ' + p.speakers.split('\n').length : 'Odpowiedź poprawna'), 4000);
+  } catch (e) { busy(false); toast('Nie działa: ' + (e.message || e), 7000); }
+});
 $('#set-author').addEventListener('input', e => { settings.author = e.target.value; saveSettings(); });
 $('#set-voice').addEventListener('change', e => { settings.voice = e.target.value; saveSettings(); });
 $('#set-rate').addEventListener('input', e => { settings.rate = +e.target.value; saveSettings(); });
@@ -1304,5 +1507,5 @@ $('#file-backup').addEventListener('change', async e => {
   show('v-notes', false);
   renderNotes();
 })();
-window.__notatnik = { DB, buildProtocol, autoCorners, warp, applyFilter, pdfProtocol, pdfNotes, pdfScan };
+window.__notatnik = { DB, buildProtocol, aiApply, aiAnalyze, ai, autoCorners, warp, applyFilter, pdfProtocol, pdfNotes, pdfScan };
 }
