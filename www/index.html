@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Notatnik</title>
+<meta name="description" content="Notatnik głosowy ze skanerem dokumentów, eksportem do PDF i protokołami.">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Notatnik">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- LISTA NOTATEK -->
+  <section class="view" id="v-notes">
+    <header class="bar">
+      <h1>Notatki</h1>
+      <div class="bar-actions">
+        <button class="txt" id="btn-select">Zaznacz</button>
+      </div>
+    </header>
+    <div class="search"><input id="q" type="search" placeholder="Szukaj w notatkach" autocomplete="off"></div>
+    <ul class="list" id="note-list"></ul>
+    <div class="empty" id="notes-empty" hidden>
+      <p class="big">Brak notatek</p>
+      <p>Dotknij <b>+</b>, aby wpisać lub podyktować pierwszą notatkę, albo dotknij czerwonego przycisku, by od razu nagrywać.</p>
+    </div>
+    <div class="selbar" id="selbar" hidden>
+      <span id="sel-count">0 zaznaczonych</span>
+      <button class="pill" id="sel-protocol">Protokół</button>
+      <button class="pill" id="sel-pdf">PDF</button>
+      <button class="pill danger" id="sel-del">Usuń</button>
+    </div>
+    <div class="fabs" id="fabs">
+      <button class="fab rec" id="fab-rec" aria-label="Nowa notatka głosowa"><span class="dot"></span></button>
+      <button class="fab" id="fab-new" aria-label="Nowa notatka">+</button>
+    </div>
+  </section>
+
+  <!-- EDYTOR NOTATKI -->
+  <section class="view" id="v-note" hidden>
+    <header class="bar">
+      <button class="txt back" data-back>Notatki</button>
+      <div class="bar-actions">
+        <button class="txt" id="note-more">Więcej</button>
+        <button class="txt strong" id="note-done">Gotowe</button>
+      </div>
+    </header>
+    <div class="editor">
+      <input id="note-title" class="title-in" placeholder="Tytuł" autocomplete="off">
+      <div class="meta" id="note-meta"></div>
+      <div class="audio" id="note-audio" hidden>
+        <button class="round" id="audio-play" aria-label="Odtwórz nagranie">▶</button>
+        <input type="range" id="audio-seek" min="0" max="1000" value="0" aria-label="Pozycja nagrania">
+        <span class="time" id="audio-time">0:00</span>
+        <button class="txt small" id="audio-speed">1×</button>
+      </div>
+      <div class="attach" id="note-images"></div>
+      <textarea id="note-text" placeholder="Pisz tutaj. Na klawiaturze iPhone'a możesz też dotknąć mikrofonu, aby dyktować."></textarea>
+    </div>
+    <div class="toolbar">
+      <button class="tool" id="t-dict"><span class="ico" data-i="mic"></span><span>Dyktuj</span></button>
+      <button class="tool" id="t-rec"><span class="ico" data-i="rec"></span><span>Nagraj</span></button>
+      <button class="tool" id="t-speak"><span class="ico" data-i="speak"></span><span>Czytaj</span></button>
+      <button class="tool" id="t-pdf"><span class="ico" data-i="pdf"></span><span>PDF</span></button>
+    </div>
+    <div class="recpanel" id="recpanel" hidden>
+      <div class="wave"><canvas id="wave"></canvas></div>
+      <div class="rec-row">
+        <span class="rec-time" id="rec-time">0:00</span>
+        <label class="chk"><input type="checkbox" id="rec-transcribe" checked> zapisuj też tekst</label>
+        <button class="pill danger" id="rec-stop">Zatrzymaj</button>
+      </div>
+      <p class="live" id="live"></p>
+    </div>
+  </section>
+
+  <!-- SKANER -->
+  <section class="view" id="v-scans" hidden>
+    <header class="bar"><h1>Skany</h1></header>
+    <ul class="grid" id="scan-list"></ul>
+    <div class="empty" id="scans-empty" hidden>
+      <p class="big">Brak skanów</p>
+      <p>Zrób zdjęcie dokumentu, paragonu albo tablicy. Potem przytniesz je, wyprostujesz i zamienisz w czytelny PDF.</p>
+    </div>
+    <div class="fabs">
+      <button class="fab" id="scan-gallery" aria-label="Z galerii" data-i="image"></button>
+      <button class="fab" id="scan-camera" aria-label="Zrób zdjęcie" data-i="camera"></button>
+    </div>
+  </section>
+
+  <!-- EDYCJA SKANU -->
+  <section class="view" id="v-scan" hidden>
+    <header class="bar">
+      <button class="txt back" data-back>Skany</button>
+      <div class="bar-actions">
+        <button class="txt" id="scan-more">Więcej</button>
+        <button class="txt strong" id="scan-done">Gotowe</button>
+      </div>
+    </header>
+    <input id="scan-title" class="title-in pad" placeholder="Nazwa dokumentu" autocomplete="off">
+    <div class="pages" id="scan-pages"></div>
+    <div class="toolbar">
+      <button class="tool" id="s-add"><span class="ico" data-i="camera"></span><span>Strona</span></button>
+      <button class="tool" id="s-ocr"><span class="ico" data-i="text"></span><span>Tekst</span></button>
+      <button class="tool" id="s-pdf"><span class="ico" data-i="pdf"></span><span>PDF</span></button>
+      <button class="tool" id="s-note"><span class="ico" data-i="note"></span><span>Do notatki</span></button>
+    </div>
+  </section>
+
+  <!-- EDYCJA STRONY SKANU -->
+  <section class="view dark" id="v-page" hidden>
+    <header class="bar">
+      <button class="txt back" id="page-cancel">Anuluj</button>
+      <div class="bar-actions"><button class="txt strong" id="page-save">Zapisz</button></div>
+    </header>
+    <div class="stage" id="stage">
+      <canvas id="page-canvas"></canvas>
+      <svg id="crop-svg"></svg>
+    </div>
+    <div class="modes" id="modes">
+      <button data-mode="crop" class="on">Kadruj</button>
+      <button data-mode="filter">Filtry</button>
+    </div>
+    <div class="panel" id="panel-crop">
+      <button class="pill" id="p-rotl">⟲ Obróć</button>
+      <button class="pill" id="p-rotr">Obróć ⟳</button>
+      <button class="pill" id="p-auto">Wykryj krawędzie</button>
+      <button class="pill" id="p-full">Całość</button>
+    </div>
+    <div class="panel" id="panel-filter" hidden>
+      <div class="chips" id="filters">
+        <button data-f="orig">Oryginał</button>
+        <button data-f="doc" class="on">Dokument</button>
+        <button data-f="gray">Szarość</button>
+        <button data-f="bw">Czarno-biały</button>
+      </div>
+      <label class="slider">Jasność <input type="range" id="f-bright" min="-60" max="60" value="0"></label>
+      <label class="slider">Kontrast <input type="range" id="f-contrast" min="-50" max="80" value="0"></label>
+    </div>
+  </section>
+
+  <!-- PROTOKOŁY -->
+  <section class="view" id="v-protocols" hidden>
+    <header class="bar"><h1>Protokoły</h1></header>
+    <ul class="list" id="proto-list"></ul>
+    <div class="empty" id="protos-empty" hidden>
+      <p class="big">Brak protokołów</p>
+      <p>W zakładce Notatki dotknij <b>Zaznacz</b>, wybierz notatki i naciśnij <b>Protokół</b>. Ustalenia i zadania wyciągnę z treści automatycznie.</p>
+    </div>
+    <div class="fabs"><button class="fab" id="proto-new" aria-label="Nowy protokół">+</button></div>
+  </section>
+
+  <!-- EDYTOR PROTOKOŁU -->
+  <section class="view" id="v-protocol" hidden>
+    <header class="bar">
+      <button class="txt back" data-back>Protokoły</button>
+      <div class="bar-actions">
+        <button class="txt" id="proto-del">Usuń</button>
+        <button class="txt strong" id="proto-pdf">PDF</button>
+      </div>
+    </header>
+    <form class="form" id="proto-form" autocomplete="off">
+      <label>Rodzaj
+        <select name="kind">
+          <option>Protokół ze spotkania</option>
+          <option>Protokół z narady</option>
+          <option>Protokół odbioru</option>
+          <option>Protokół z oględzin</option>
+          <option>Notatka służbowa</option>
+        </select>
+      </label>
+      <label>Temat<input name="title" placeholder="np. Spotkanie w sprawie remontu"></label>
+      <div class="two">
+        <label>Data<input name="date" type="date"></label>
+        <label>Godzina<input name="time" type="time"></label>
+      </div>
+      <label>Miejsce<input name="place" placeholder="np. biuro, ul. Długa 5"></label>
+      <label>Prowadzący / sporządził<input name="author"></label>
+      <label>Uczestnicy <small>(jedna osoba w wierszu)</small><textarea name="people" rows="3"></textarea></label>
+      <label>Porządek / cel<textarea name="agenda" rows="3"></textarea></label>
+      <label>Przebieg<textarea name="body" rows="8"></textarea></label>
+      <label>Ustalenia <small>(jedno w wierszu)</small><textarea name="decisions" rows="4"></textarea></label>
+      <label>Zadania <small>(zadanie – osoba – termin)</small><textarea name="tasks" rows="4"></textarea></label>
+      <label>Uwagi<textarea name="notes" rows="2"></textarea></label>
+      <label class="chk"><input type="checkbox" name="sign" checked> miejsca na podpisy w PDF</label>
+      <p class="hint" id="proto-src"></p>
+    </form>
+  </section>
+
+  <!-- USTAWIENIA -->
+  <section class="view" id="v-settings" hidden>
+    <header class="bar"><h1>Ustawienia</h1></header>
+    <div class="form">
+      <div class="card" id="install-card">
+        <b>Zainstaluj na ekranie głównym</b>
+        <p>W Safari dotknij <b>Udostępnij</b> (kwadrat ze strzałką), potem <b>Do ekranu początkowego</b>. Tak zainstalowana aplikacja działa offline, a iPhone nie kasuje jej danych.</p>
+      </div>
+      <label>Twoje imię i nazwisko <small>(do protokołów)</small><input id="set-author"></label>
+      <label>Głos do czytania notatek<select id="set-voice"></select></label>
+      <label class="slider">Tempo czytania <input type="range" id="set-rate" min="0.6" max="1.6" step="0.1" value="1"></label>
+      <button class="pill" id="set-test">Posłuchaj próbki</button>
+      <div class="card">
+        <b>Pamięć</b>
+        <p id="storage-info">…</p>
+      </div>
+      <div class="card">
+        <b>Kopia zapasowa</b>
+        <p>Wszystko jest zapisane tylko na tym telefonie. Rób co jakiś czas kopię do Plików lub iCloud Drive.</p>
+        <div class="row">
+          <button class="pill" id="backup-out">Zrób kopię</button>
+          <button class="pill" id="backup-in">Wczytaj kopię</button>
+        </div>
+      </div>
+      <p class="hint">Notatnik · wersja <span id="ver"></span></p>
+    </div>
+  </section>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="v-notes" class="on"><span class="ti" data-i="notes"></span>Notatki</button>
+    <button data-tab="v-scans"><span class="ti" data-i="scan"></span>Skany</button>
+    <button data-tab="v-protocols"><span class="ti" data-i="proto"></span>Protokoły</button>
+    <button data-tab="v-settings"><span class="ti" data-i="gear"></span>Ustawienia</button>
+  </nav>
+</div>
+
+<!-- Arkusz akcji i dialogi -->
+<div class="sheet-bg" id="sheet-bg" hidden>
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+</div>
+<div class="toast" id="toast" hidden></div>
+<div class="busy" id="busy" hidden><div class="busy-box"><div class="spin"></div><p id="busy-text">Proszę czekać…</p></div></div>
+
+<input type="file" id="file-camera" accept="image/*" capture="environment" hidden>
+<input type="file" id="file-gallery" accept="image/*" multiple hidden>
+<input type="file" id="file-backup" accept=".json,application/json" hidden>
+
+<script src="vendor/jspdf.umd.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

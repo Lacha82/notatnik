@@ -1,0 +1,63 @@
+name: Zbuduj IPA
+
+on:
+  push:
+    branches: [main, notatnik]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Zależności
+        run: npm ci
+
+      - name: Synchronizacja Capacitor
+        run: npx cap sync ios
+
+      - name: Wersja Xcode
+        run: xcodebuild -version
+
+      - name: Budowanie (bez podpisu)
+        run: |
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION=1.0.${{ github.run_number }} CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build
+
+      - name: Pakowanie IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app Payload/
+          zip -qry Notatnik.ipa Payload
+          ls -la Notatnik.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Notatnik-ipa
+          path: Notatnik.ipa
+
+      - name: Wydanie do pobrania
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" Notatnik.ipa \
+            --title "Notatnik 1.0.${{ github.run_number }}" \
+            --notes "Niepodpisany plik IPA. Zainstaluj przez Sideloadly (Windows) swoim Apple ID. Instrukcja w README."

@@ -1,0 +1,8 @@
+{
+  "appId": "pl.lacha82.notatnik",
+  "appName": "Notatnik",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "never"
+  }
+}
