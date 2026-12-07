@@ -190,8 +190,8 @@ $('#sel-pdf').addEventListener('click', async () => {
 });
 $('#sel-protocol').addEventListener('click', async () => {
   const chosen = notes.filter(n => selected.has(n.id)).sort((a, b) => a.created - b.created);
-  selecting = false; selected.clear();
-  await openProtocol(buildProtocol(chosen), true);
+  selecting = false; selected.clear(); renderNotes();
+  await quickProtocol(chosen);
 });
 $('#fab-new').addEventListener('click', () => { openNote(newNote()); setTimeout(() => $('#note-text').focus(), 60); });
 $('#fab-rec').addEventListener('click', () => { openNote(newNote()); startRecording(); });
@@ -242,7 +242,7 @@ $('#note-more').addEventListener('click', async () => {
     { v: 'del', label: 'Usuń notatkę', danger: true }
   ]);
   if (v === 'pdf') { touchNote(); await persistNote(); await deliverPdf(await pdfNotes([cur]), noteTitle(cur)); }
-  if (v === 'proto') { touchNote(); await persistNote(); const p = buildProtocol([cur]); await leaveNote(); show('v-protocols'); await openProtocol(p, true); }
+  if (v === 'proto') { touchNote(); await persistNote(); await quickProtocol([cur]); }
   if (v === 'copy') { try { await navigator.clipboard.writeText((cur.title ? cur.title + '\n\n' : '') + $('#note-text').value); toast('Skopiowano'); } catch { toast('Nie udało się skopiować'); } }
   if (v === 'audio') { const b = await DB.blob(cur.audio); deliverFile(b, safeName(noteTitle(cur)) + (b.type.includes('mp4') ? '.m4a' : '.webm')); }
   if (v === 'delaudio' && await confirmDlg('Usunąć nagranie?', 'Tekst notatki zostanie.')) { await DB.delBlobs([cur.audio]); cur.audio = null; cur.duration = 0; await persistNote(); loadAudio(); }
@@ -386,10 +386,59 @@ $('#t-dict').addEventListener('click', () => {
 
 /* ---------- nagrywanie dźwięku ---------- */
 const rec = { active: false, mr: null, chunks: [], stream: null, start: 0, timer: null, ctx: null, raf: 0, wake: null };
+const NREC = NATIVE && CAP.getPlatform?.() === 'ios' ? (CAP.Plugins?.NativeRecorder || CAP.registerPlugin?.('NativeRecorder')) : null;
+function recUI(on) {
+  $('#recpanel').hidden = !on; $('#t-rec').classList.toggle('on', on);
+  $('#t-rec .ico').innerHTML = icon(on ? 'stop' : 'rec'); $('#t-rec span:last-child').textContent = on ? 'Stop' : 'Nagraj';
+  $('#rec-transcribe').closest('label').hidden = !!NREC;
+}
+async function startNativeRecording() {
+  rec.subs = [];
+  try {
+    rec.subs.push(await NREC.addListener('partial', d => { $('#live').textContent = d.text || ''; const l = $('#live'); l.scrollTop = l.scrollHeight; }));
+    rec.subs.push(await NREC.addListener('level', d => { rec.level = d.value || 0; }));
+    const r = await NREC.start({ language: 'pl-PL' });
+    if (r && r.speech === false) toast('Zamiana mowy na tekst jest wyłączona – nagrywam sam dźwięk. Włącz ją: Ustawienia → Notatnik → Rozpoznawanie mowy.', 4500);
+  } catch (e) {
+    for (const h of rec.subs.splice(0)) try { await h.remove(); } catch {}
+    return sheet(`<h3>Brak dostępu do mikrofonu</h3><p>Zezwól na mikrofon i rozpoznawanie mowy: Ustawienia iPhone'a → Notatnik. Potem spróbuj ponownie.</p><button class="cancel" data-v="">OK</button>`);
+  }
+  rec.active = true; rec.native = true; rec.start = Date.now(); rec.level = 0;
+  recUI(true); $('#live').textContent = 'Mów – tekst pojawi się tutaj…';
+  rec.timer = setInterval(() => $('#rec-time').textContent = fmtDur((Date.now() - rec.start) / 1000), 250);
+  $('#rec-time').textContent = '0:00';
+  drawLevels();
+}
+function drawLevels() {
+  const cv = $('#wave'), g = cv.getContext('2d'), hist = [];
+  const loop = () => {
+    const W = cv.width = cv.clientWidth * devicePixelRatio, H = cv.height = cv.clientHeight * devicePixelRatio;
+    hist.push(Math.min(1, (rec.level || 0) * 6)); while (hist.length > 90) hist.shift();
+    g.clearRect(0, 0, W, H); g.fillStyle = '#e5484d'; const bw = W / 90;
+    hist.forEach((v, i) => { const h = Math.max(2 * devicePixelRatio, v * H); g.fillRect(i * bw + bw * .2, (H - h) / 2, bw * .6, h); });
+    rec.raf = requestAnimationFrame(loop);
+  };
+  loop();
+}
+async function stopNativeRecording() {
+  rec.active = false; rec.native = false;
+  clearInterval(rec.timer); cancelAnimationFrame(rec.raf);
+  busy(true, 'Kończę nagranie i zapisuję tekst…');
+  let r = null, blob = null;
+  try {
+    r = await NREC.stop();
+    blob = await (await fetch(CAP.convertFileSrc(r.uri))).blob();
+    blob = new Blob([blob], { type: 'audio/mp4' });
+  } catch (e) { console.error(e); }
+  for (const h of (rec.subs || []).splice(0)) try { await h.remove(); } catch {}
+  busy(false); recUI(false); $('#live').textContent = '';
+  return { blob, text: (r?.text || '').trim(), duration: r?.duration || (Date.now() - rec.start) / 1000 };
+}
 async function startRecording() {
+  if (cur.audio && !await confirmDlg('Zastąpić nagranie?', 'Ta notatka ma już nagranie. Nowe nagranie je zastąpi.', 'Nagraj od nowa')) return;
+  if (NREC) { stopSpeaking(); audioEl?.pause(); return startNativeRecording(); }
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return toast('Ta przeglądarka nie obsługuje nagrywania. Otwórz aplikację w Safari.');
   stopSpeaking(); audioEl?.pause();
-  if (cur.audio && !await confirmDlg('Zastąpić nagranie?', 'Ta notatka ma już nagranie. Nowe nagranie je zastąpi.', 'Nagraj od nowa')) return;
   try {
     rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   } catch (e) {
@@ -411,6 +460,11 @@ async function startRecording() {
 }
 async function stopRecording() {
   if (!rec.active) return;
+  if (rec.native) {
+    const r = await stopNativeRecording();
+    if (r.text) { const ta = $('#note-text'); ta.value = ta.value.trim() ? ta.value.trimEnd() + '\n\n' + r.text : r.text; }
+    return saveRecording(r.blob, r.duration, !!r.text);
+  }
   rec.active = false;
   stopDictation();
   clearInterval(rec.timer); cancelAnimationFrame(rec.raf);
@@ -420,16 +474,19 @@ async function stopRecording() {
   rec.mr.stop(); await done;
   rec.stream.getTracks().forEach(t => t.stop());
   const blob = new Blob(rec.chunks, { type: rec.mr.mimeType || 'audio/mp4' });
-  $('#recpanel').hidden = true; $('#t-rec').classList.remove('on');
-  $('#t-rec .ico').innerHTML = icon('rec'); $('#t-rec span:last-child').textContent = 'Nagraj';
-  if (!blob.size) return toast('Nagranie jest puste');
+  recUI(false);
+  return saveRecording(blob, (Date.now() - rec.start) / 1000, !!$('#note-text').value.trim());
+}
+async function saveRecording(blob, duration, hasText) {
+  if (!blob?.size) { touchNote(); await persistNote(); return toast('Nagranie jest puste'); }
   if (cur.audio) await DB.delBlobs([cur.audio]);
   cur.audio = await DB.putBlob(blob);
-  cur.duration = (Date.now() - rec.start) / 1000;
+  cur.duration = duration;
   if (!cur.title.trim() && !$('#note-title').value.trim()) { $('#note-title').value = 'Notatka głosowa ' + fmtDate(cur.created); }
   touchNote(); await persistNote();
   await loadAudio();
-  toast('Nagranie zapisane (' + fmtDur(cur.duration) + ')');
+  if (hasText) await quickProtocol([cur], true);
+  else toast('Nagranie zapisane (' + fmtDur(cur.duration) + ')');
 }
 function drawWave() {
   const cv = $('#wave'), g = cv.getContext('2d');
@@ -476,6 +533,7 @@ function speak(text) {
 }
 function stopSpeaking() { speaking = false; try { speechSynthesis.cancel(); } catch {} $('#t-speak').classList.remove('on'); $('#t-speak span:last-child').textContent = 'Czytaj'; }
 $('#t-speak').addEventListener('click', () => speaking ? stopSpeaking() : speak(($('#note-title').value ? $('#note-title').value + '. ' : '') + $('#note-text').value));
+$('#t-proto').addEventListener('click', async () => { touchNote(); await persistNote(); await quickProtocol([cur]); });
 $('#t-pdf').addEventListener('click', async () => { touchNote(); await persistNote(); await deliverPdf(await pdfNotes([cur]), noteTitle(cur)); });
 
 /* =========================================================
@@ -837,51 +895,134 @@ async function ocrScan(s) {
    ========================================================= */
 let protos = [], proto = null;
 const DEC_RE = /^\s*(?:[-•*]\s*)?(ustalenie|ustalono|ustalenia|uzgodniono|postanowiono|zdecydowano|decyzja|wniosek|wnioski)\s*[:\-–,]?\s*/i;
-const DEC_IN = /\b(ustalono|uzgodniono|postanowiono|zdecydowano|zatwierdzono|przyjęto)\b/i;
+const DEC_IN = /\b(ustalono|uzgodniono|postanowiono|zdecydowano|zatwierdzono|przyjęto|zgodzili(?:śmy)? się|umówili(?:śmy)? się|decyzja)\b/i;
 const TASK_RE = /^\s*(?:[-•*]\s*)?(?:\[\s?\]\s*)?(zadanie|zadania|todo|do zrobienia|trzeba|należy|musimy|proszę)\s*[:\-–,]?\s*/i;
-const TASK_IN = /\b(do dnia|do końca|termin|odpowiedzialn|zrobi|przygotuje|wyśle|sprawdzi|zadzwoni|zamówi)\w*/i;
-const PEOPLE_RE = /^\s*(obecni|uczestnicy|obecny|obecna|udział wzięli)\s*[:\-–]\s*(.+)$/i;
-const PLACE_RE = /^\s*(miejsce|lokalizacja|adres)\s*[:\-–]\s*(.+)$/i;
-const AGENDA_RE = /^\s*(temat|porządek|cel spotkania|cel|agenda)\s*[:\-–]\s*(.+)$/i;
+const TASK_VERBS = 'zrobi|przygotuje|wyśle|wyślą|sprawdzi|sprawdzą|zadzwoni|zamówi|zamówią|napisze|przekaże|załatwi|dostarczy|odbierze|skontaktuje|ustali|zorganizuje|przygotują|zrobią|opracuje|uzupełni|poprawi|zamontuje|wymieni|naprawi|zapłaci|wystawi|podpisze|przeliczy|zweryfikuje|dopilnuje|zgłosi';
+const TASK_IN = new RegExp(`\\b(do dnia|do końca|termin|odpowiedzialn\\w*|ma\\s+\\w+ć|mają\\s+\\w+ć|musi|musimy|trzeba|należy|do zrobienia|${TASK_VERBS})\\b`, 'i');
+const PEOPLE_RE = /^\s*(?:obecni|obecne|uczestnicy|obecny|obecna|udział wzięli|na spotkaniu byli|byli obecni|uczestniczyli)\s*[:\-–,]?\s*(.+)$/i;
+const PLACE_RE = /^\s*(?:miejsce(?: spotkania)?|lokalizacja|adres)\s*[:\-–,]?\s*(.+)$/i;
+const AGENDA_RE = /^\s*(?:temat(?: spotkania)?|porządek(?: obrad)?|cel spotkania|cel|agenda)\s*[:\-–,]?\s*(.+)$/i;
+const AGENDA_IN = /^(?:omówiliśmy|omówiono|omawialiśmy|rozmawialiśmy o|rozmawiano o|dyskutowaliśmy o|dyskutowano o|przedstawiono|przedstawiłem|przedstawiłam|tematem było|tematem były|głównym tematem był[oa]?)\s+(.+)$/i;
+const MONTHS = 'stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|października|listopada|grudnia';
+const DEADLINE_RE = new RegExp(`\\b(?:(?:do|na|przed)\\s+(?:dnia\\s+)?(?:\\d{1,2}[./-]\\d{1,2}(?:[./-]\\d{2,4})?|\\d{1,2}\\s+(?:${MONTHS})(?:\\s+\\d{4})?|poniedziałku|wtorku|środy|czwartku|piątku|soboty|niedzieli|poniedziałek|wtorek|środę|czwartek|piątek|sobotę|niedzielę|jutra|jutro|pojutrza|końca\\s+(?:tygodnia|miesiąca|roku|dnia|${MONTHS})|przyszłego\\s+tygodnia|świąt)|termin(?:em)?\\s*(?:to|:|–|-)?\\s*\\d{1,2}[./-]\\d{1,2}(?:[./-]\\d{2,4})?|(?:w|we)\\s+(?:poniedziałek|wtorek|środę|czwartek|piątek|sobotę|niedzielę)|jutro|pojutrze|(?:w\\s+)?przyszłym\\s+tygodniu|dzisiaj|dziś)\\b`, 'i');
+const NAME_START = new RegExp(`^((?:pan(?:i)?\\s+)?[A-ZĄĆĘŁŃÓŚŹŻ][a-ząćęłńóśźż]+(?:\\s+[A-ZĄĆĘŁŃÓŚŹŻ][a-ząćęłńóśźż]+)?)\\s+(?:${TASK_VERBS}|ma\\s+\\w+ć|musi)\\b`);
+const NOT_NAMES = /^(ekipa|firma|wykonawca|inwestor|kierownik|zespół|biuro|dział|pogoda|on|ona|oni|ktoś|każdy|my|wy|ja|ty)$/i;
 
+const ABBR = /(?:^|\s)(?:ul|al|pl|os|nr|np|godz|tel|ok|tj|tzw|m\.in|ds|św|im|dr|mgr|inż|prof|wg|zob|r|św|min|max|szt|kpl|ust|pkt|art|lok|m|tys|mln|zł|gr|ws)\.$/i;
 function sentences(text) {
-  return (text || '').split(/\n+/).flatMap(l => l.split(/(?<=[.!?])\s+(?=[A-ZĄĆĘŁŃÓŚŹŻ„"])/)).map(s => s.trim()).filter(Boolean);
+  return (text || '').split(/\n+/).flatMap(l => {
+    const parts = l.split(/(?<=[.!?])\s+(?=[A-ZĄĆĘŁŃÓŚŹŻ„"0-9])/), out = [];
+    for (const x of parts) { if (out.length && ABBR.test(out[out.length - 1])) out[out.length - 1] += ' ' + x; else out.push(x); }
+    return out;
+  }).map(s => s.trim()).filter(Boolean);
 }
+const splitPeople = s => s.split(/\s*(?:[,;\n]|\s+oraz\s+|\s+i\s+)\s*/).map(x => cap(x.replace(/[.]+$/, ''))).filter(x => x && x.length < 60);
+const cap = s => { s = s.trim().replace(/[.,;:]+$/, ''); return s ? s[0].toUpperCase() + s.slice(1) : s; };
+const paragraphs = txt => {
+  // długie dyktowane teksty dzielimy na akapity po ok. 4 zdania
+  return txt.split(/\n{2,}/).map(par => {
+    if (par.includes('\n')) return par;
+    const ss = sentences(par); if (ss.length <= 5) return par;
+    const out = []; for (let i = 0; i < ss.length; i += 4) out.push(ss.slice(i, i + 4).join(' '));
+    return out.join('\n\n');
+  }).join('\n\n');
+};
+
 function buildProtocol(list) {
   const first = list[0], d = new Date(first?.created || Date.now());
   const p = {
-    id: uid(), kind: 'Protokół ze spotkania', title: list.length === 1 ? noteTitle(first) : '',
+    id: uid(), kind: 'Protokół ze spotkania', title: '',
     date: localISODate(d), time: pad(d.getHours()) + ':' + pad(d.getMinutes()), place: '', author: settings.author || '',
     people: '', agenda: '', body: '', decisions: '', tasks: '', notes: '', sign: true,
     sources: list.map(n => n.id), created: Date.now(), updated: Date.now()
   };
-  const dec = [], tasks = [], people = [], bodyParts = [];
+  const dec = [], tasks = [], people = [], agenda = [], bodyParts = [];
   for (const n of list) {
     const kept = [];
-    for (const line of (n.text || '').split('\n')) {
+    for (const s of sentences(n.text)) {
       let m;
-      if ((m = line.match(PEOPLE_RE))) { people.push(...m[2].split(/[,;]| i /).map(s => s.trim()).filter(Boolean)); continue; }
-      if ((m = line.match(PLACE_RE))) { p.place ||= m[2].trim(); continue; }
-      if ((m = line.match(AGENDA_RE))) { p.agenda += (p.agenda ? '\n' : '') + m[2].trim(); continue; }
-      kept.push(line);
-    }
-    const txt = kept.join('\n').trim();
-    for (const s of sentences(txt)) {
+      if ((m = s.match(PEOPLE_RE))) { people.push(...splitPeople(m[1])); continue; }
+      if ((m = s.match(PLACE_RE))) { p.place ||= cap(m[1]); continue; }
+      if ((m = s.match(AGENDA_RE))) { agenda.push(cap(m[1])); continue; }
+      kept.push(s);
+      if ((m = s.match(AGENDA_IN))) agenda.push(cap(m[1]));
       if (DEC_RE.test(s)) dec.push(cap(s.replace(DEC_RE, '').replace(/^że\s+/i, '')));
       else if (TASK_RE.test(s)) tasks.push(cap(s.replace(TASK_RE, '')));
-      else if (DEC_IN.test(s)) dec.push(cap(s.replace(/^(ustalono|uzgodniono|postanowiono|zdecydowano)\s*,?\s*(że\s+)?/i, '')));
-      else if (TASK_IN.test(s)) tasks.push(cap(s));
+      else if (DEC_IN.test(s)) dec.push(cap(s.replace(/^(ustalono|uzgodniono|postanowiono|zdecydowano|zgodzili(?:śmy)? się|umówili(?:śmy)? się)\s*,?\s*(że\s+|na\s+)?/i, '')));
+      else if (TASK_IN.test(s) || (DEADLINE_RE.test(s) && NAME_START.test(s))) tasks.push(cap(s));
     }
+    const txt = paragraphs(kept.join(' ').replace(/\s+\n/g, '\n').trim());
     if (txt) bodyParts.push(list.length > 1 ? `${noteTitle(n)} (${fmtAbs(n.created)}):\n${txt}` : txt);
   }
   p.body = bodyParts.join('\n\n');
   p.decisions = [...new Set(dec)].join('\n');
-  p.tasks = [...new Set(tasks)].join('\n');
   p.people = [...new Set(people)].join('\n');
-  if (!p.title && list.length > 1) p.title = 'Spotkanie ' + plDate(p.date);
+  if (!agenda.length && list.length > 1) agenda.push(...list.map(n => noteTitle(n)).filter(t => !/^Notatka głosowa/.test(t)));
+  p.agenda = [...new Set(agenda)].join('\n');
+  const t1 = list.length === 1 ? noteTitle(first) : '';
+  p.title = t1 && !/^(Notatka głosowa|Nowa notatka)/.test(t1) ? t1 : agenda[0] ? shorten(agenda[0]) : 'Spotkanie ' + plDate(p.date);
+  p._raw = [...new Set(tasks)];
+  formatTasks(p);
   return p;
 }
-const cap = s => { s = s.trim().replace(/[.,;]+$/, ''); return s ? s[0].toUpperCase() + s.slice(1) : s; };
+// "zadanie – osoba – termin"
+function formatTasks(p) {
+  const raw = p._raw || []; if (!raw.length) return;
+  const ppl = (p.people || '').split('\n').map(s => s.trim()).filter(Boolean);
+  p.tasks = raw.map(t => {
+    if (/\s[–—-]\s.*\s[–—-]\s/.test(t)) return t;
+    let task = t, who = '', when = '';
+    const dm = task.match(DEADLINE_RE);
+    if (dm) { when = dm[0].replace(/^termin(?:em)?\s*(?:to|:|–|-)?\s*/i, '').trim(); task = task.replace(dm[0], ' ').replace(/\s{2,}/g, ' ').replace(/\s+([,.;])/g, '$1'); }
+    const nm = task.match(NAME_START);
+    if (nm && !NOT_NAMES.test(nm[1].replace(/^pan(i)?\s+/i, ''))) who = nm[1];
+    if (!who) for (const person of ppl) {
+      const parts = person.split(/\s+/).filter(x => x.length > 2);
+      if (parts.some(w => new RegExp(`\\b${w.slice(0, Math.max(3, w.length - 2)).replace(/[.*+?^${}()|[\]\\]/g, '')}\\w*`, 'i').test(task))) { who = person; break; }
+    }
+    task = cap(task.replace(/\s*,\s*$/, ''));
+    return who || when ? [task, who, when].join(' – ').replace(/ – $/, '') : task;
+  }).join('\n');
+}
+
+/* ---------- protokół jednym dotknięciem ---------- */
+async function quickProtocol(list, fromRec = false) {
+  if (!list.some(n => (n.text || '').trim())) return toast(fromRec ? 'Nagranie nie ma jeszcze tekstu – nie mogę zrobić protokołu' : 'Brak tekstu – podyktuj lub wpisz treść notatki');
+  const p = buildProtocol(list);
+  const last = JSON.parse(localStorage.getItem('notatnik-lastproto') || '{}');
+  const v = await sheet(`<h3>${fromRec ? 'Protokół z nagrania' : 'Protokół'}</h3>
+    <p>Uzupełnij tylko te trzy pola. Temat, przebieg, ustalenia i zadania ułożę sam z treści.</p>
+    <div class="qp">
+      <label>Miejsce<input id="qp-place" autocomplete="off"></label>
+      <label>Prowadzący<input id="qp-author" autocomplete="off"></label>
+      <label>Uczestnicy <small>(po przecinku)</small><textarea id="qp-people" rows="3"></textarea></label>
+    </div>
+    <button class="opt go" id="qp-go">Utwórz protokół PDF</button>
+    <button class="cancel" data-v="">${fromRec ? 'Nie teraz' : 'Anuluj'}</button>`, s => {
+    s.querySelector('#qp-place').value = p.place || last.place || '';
+    s.querySelector('#qp-author').value = p.author || last.author || '';
+    s.querySelector('#qp-people').value = (p.people ? p.people.split('\n') : last.people || []).join(', ');
+    s.querySelector('#qp-go').addEventListener('click', () => {
+      p.place = s.querySelector('#qp-place').value.trim();
+      p.author = s.querySelector('#qp-author').value.trim();
+      p.people = splitPeople(s.querySelector('#qp-people').value).join('\n');
+      closeSheet('go');
+    });
+  });
+  if (v !== 'go') return;
+  localStorage.setItem('notatnik-lastproto', JSON.stringify({ place: p.place, author: p.author, people: p.people.split('\n').filter(Boolean) }));
+  if (!settings.author && p.author) { settings.author = p.author; saveSettings(); }
+  formatTasks(p); delete p._raw;
+  await DB.put('protocols', p);
+  let blob; try { blob = await pdfProtocol(p); } catch (e) { console.error(e); return toast('Nie udało się utworzyć PDF'); }
+  deliverFile(blob, safeName(p.title || p.kind) + '.pdf', true, () => editProtocolFromAnywhere(p));
+}
+async function editProtocolFromAnywhere(p) {
+  const curView = $$('.view').find(v => !v.hidden)?.id;
+  if (curView === 'v-note') await leaveNote();
+  if (curView === 'v-scan') await leaveScan();
+  show('v-protocols'); await renderProtocols(); await openProtocol(p);
+}
 
 async function renderProtocols() {
   protos = (await DB.all('protocols')).sort((a, b) => b.updated - a.updated);
@@ -1020,7 +1161,7 @@ function pdfProtocolDoc(p, doc) {
   const tl = lines(p.tasks);
   if (tl.length) {
     w.space(2); w.need(20); w.text('Zadania', { size: 12, bold: true, gap: 1.5 });
-    const cols = [10, w.W - 10 - 42 - 28, 42, 28], hdr = ['Lp.', 'Zadanie', 'Odpowiedzialny', 'Termin'];
+    const cols = [10, w.W - 10 - 38 - 34, 38, 34], hdr = ['Lp.', 'Zadanie', 'Odpowiedzialny', 'Termin'];
     const row = (cells, bold) => {
       doc.setFont('Sans', bold ? 'bold' : 'normal'); doc.setFontSize(10);
       const wrapped = cells.map((c, i) => doc.splitTextToSize(String(c || ''), cols[i] - 3));
@@ -1032,7 +1173,7 @@ function pdfProtocolDoc(p, doc) {
       doc.line(w.M, w.y + h, w.M + w.W, w.y + h); w.y += h;
     };
     row(hdr, true);
-    tl.forEach((t, i) => { const parts = t.split(/\s+[–—-]\s+|\s*\|\s*/); row([i + 1 + '.', parts[0], parts[1] || '', parts.slice(2).join(' ') || ''], false); });
+    tl.forEach((t, i) => { const parts = t.split(/\s*[–—|]\s*|\s+-\s+/); row([i + 1 + '.', parts[0], parts[1] || '', parts.slice(2).join(' ') || ''], false); });
     w.space(3);
   }
   section('Uwagi', p.notes, false);
@@ -1057,9 +1198,9 @@ async function deliverPdf(blobOrPromise, name) {
   let blob; try { blob = await blobOrPromise; } catch (e) { console.error(e); return toast('Nie udało się utworzyć PDF'); }
   deliverFile(blob, safeName(name) + '.pdf', true);
 }
-function deliverFile(blob, filename, isPdf = false) {
+function deliverFile(blob, filename, isPdf = false, onEdit = null) {
   const file = new File([blob], filename, { type: blob.type || (isPdf ? 'application/pdf' : 'application/octet-stream') });
-  shareSheet([file], filename);
+  shareSheet([file], filename, onEdit);
 }
 async function nativeShare(files, title) {
   const { Filesystem, Share } = CAP.Plugins;
@@ -1075,12 +1216,14 @@ async function nativeShare(files, title) {
     await Share.share({ title, files: urls });
   } catch (e) { busy(false); if (!/cancel/i.test(e?.message || '')) toast('Nie udało się udostępnić pliku'); }
 }
-function shareSheet(files, title) {
+function shareSheet(files, title, onEdit = null) {
+  const editBtn = onEdit ? '<button class="opt" id="sh-edit">Popraw protokół w aplikacji</button>' : '';
+  const hookEdit = s => s.querySelector('#sh-edit')?.addEventListener('click', () => { closeSheet('edit'); onEdit(); });
   if (NATIVE && CAP.Plugins?.Share && CAP.Plugins?.Filesystem) {
     return sheet(`<h3>${esc(files.length === 1 ? files[0].name : files.length + ' plików')}</h3>
       <p>Gotowe. Udostępnij, aby zapisać w Plikach, wysłać mailem, WhatsAppem lub AirDropem.</p>
-      <button class="opt" id="sh-share">Udostępnij / Zapisz w Plikach</button>
-      <button class="cancel" data-v="">Zamknij</button>`, s => s.querySelector('#sh-share').addEventListener('click', () => { closeSheet('ok'); nativeShare(files, title); }));
+      <button class="opt" id="sh-share">Udostępnij / Zapisz w Plikach</button>${editBtn}
+      <button class="cancel" data-v="">Zamknij</button>`, s => { hookEdit(s); s.querySelector('#sh-share').addEventListener('click', () => { closeSheet('ok'); nativeShare(files, title); }); });
   }
   const canShare = navigator.canShare?.({ files });
   const url = files.length === 1 ? URL.createObjectURL(files[0]) : null;
@@ -1088,7 +1231,8 @@ function shareSheet(files, title) {
     <p>Gotowe. ${canShare ? 'Udostępnij, aby zapisać w Plikach, wysłać mailem lub AirDropem.' : 'Pobierz plik na urządzenie.'}</p>
     ${canShare ? '<button class="opt" id="sh-share">Udostępnij / Zapisz w Plikach</button>' : ''}
     ${url ? `<a class="opt" id="sh-open" href="${url}" target="_blank" rel="noopener" ${canShare ? '' : `download="${esc(files[0].name)}"`}>${canShare ? 'Otwórz podgląd' : 'Pobierz'}</a>` : ''}
-    <button class="cancel" data-v="">Zamknij</button>`, s => {
+    ${editBtn}<button class="cancel" data-v="">Zamknij</button>`, s => {
+    hookEdit(s);
     s.querySelector('#sh-share')?.addEventListener('click', async () => {
       try { await navigator.share({ files, title }); closeSheet('ok'); } catch (e) { if (e.name !== 'AbortError') toast('Nie udało się udostępnić'); }
     });

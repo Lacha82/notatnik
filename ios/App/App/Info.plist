@@ -38,6 +38,10 @@
 	<string>Notatnik wczytuje zdjęcia dokumentów z galerii.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Notatnik zamienia Twoją mowę na tekst notatki.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
