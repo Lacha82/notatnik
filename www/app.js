@@ -1,6 +1,6 @@
 /* Notatnik – notatki głosowe, skaner, PDF i protokoły. Wszystko zapisane lokalnie (IndexedDB). */
 {
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -111,7 +111,7 @@ const stack = [];
 const TABS = ['v-notes', 'v-scans', 'v-protocols', 'v-settings'];
 function show(id, push = true) {
   const cur = $$('.view').find(v => !v.hidden);
-  if (cur && push) stack.push(cur.id);
+  if (cur && push && cur.id !== id) stack.push(cur.id);
   $$('.view').forEach(v => v.hidden = v.id !== id);
   $('#tabs').classList.toggle('hide', !TABS.includes(id));
   if (TABS.includes(id)) { stack.length = 0; $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === id)); }
@@ -992,7 +992,7 @@ const AI_PROVIDERS = {
   gemini: { name: 'Gemini (Google)', model: 'gemini-4-hydrogen', models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'], keyUrl: 'https://aistudio.google.com/api-keys', audio: true },
   custom: { name: 'Inny (zgodny z OpenAI)', model: '', models: [], keyUrl: '', audio: false }
 };
-const ai = Object.assign({ provider: '', key: '', model: '', base: '', auto: true, audio: true }, JSON.parse(localStorage.getItem('notatnik-ai') || '{}'));
+const ai = Object.assign({ provider: '', key: '', model: '', base: '', auto: true, audio: true, instr: '' }, JSON.parse(localStorage.getItem('notatnik-ai') || '{}'));
 const saveAi = () => localStorage.setItem('notatnik-ai', JSON.stringify(ai));
 const aiReady = () => !!(ai.provider && ai.key.trim() && (ai.provider !== 'custom' || (ai.base.trim() && ai.model.trim())));
 const aiModel = () => ai.model.trim() || AI_PROVIDERS[ai.provider]?.model || '';
@@ -1057,7 +1057,7 @@ async function aiCallAnthropic(prompt) {
     'content-type': 'application/json', 'x-api-key': ai.key.trim(), 'anthropic-version': '2026-10-21',
     'anthropic-dangerous-direct-browser-access': 'true'
   };
-  const body = { model, max_tokens: 16000, system: AI_SYSTEM, messages: [{ role: 'user', content: prompt }] };
+  const body = { model, max_tokens: 16000, system: aiSystem(), messages: [{ role: 'user', content: prompt }] };
   if (/^claude-(opus-5-5|sonnet-5-5|opus-5)$/.test(model)) { headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; body.fallbacks = 'default'; }
   const r = await aiFetch('https://api.anthropic.com/v1/messages', headers, body);
   if (r.stop_reason === 'refusal') throw new Error('model odmówił analizy tej treści');
@@ -1065,7 +1065,7 @@ async function aiCallAnthropic(prompt) {
 }
 async function aiCallOpenAI(prompt, base, official) {
   const url = base.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '') + '/chat/completions';
-  const body = { model: aiModel(), messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }] };
+  const body = { model: aiModel(), messages: [{ role: 'system', content: aiSystem() }, { role: 'user', content: prompt }] };
   // Inne serwisy (np. Venice) nie zawsze znają json_object – tam wystarcza polecenie w treści
   if (official) body.response_format = { type: 'json_object' };
   if (/venice\.ai/i.test(url)) body.venice_parameters = { include_venice_system_prompt: false, strip_thinking_response: true };
@@ -1077,7 +1077,7 @@ async function aiCallGemini(prompt, audio) {
   if (audio) parts.push({ inline_data: { mime_type: audio.type, data: audio.data } });
   const r = await aiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiModel())}:generateContent`,
     { 'Content-Type': 'application/json', 'x-goog-api-key': ai.key.trim() }, {
-      systemInstruction: { parts: [{ text: AI_SYSTEM }] },
+      systemInstruction: { parts: [{ text: aiSystem() }] },
       contents: [{ role: 'user', parts }],
       generationConfig: { responseMimeType: 'application/json' }
     });
@@ -1087,6 +1087,12 @@ async function aiCallGemini(prompt, audio) {
 // m4a z iPhone'a / webm z przeglądarki → typ, który zna Gemini
 const aiAudioType = t => /webm/.test(t) ? 'audio/webm' : /ogg/.test(t) ? 'audio/ogg' : /mpeg|mp3/.test(t) ? 'audio/mp3' : /wav/.test(t) ? 'audio/wav' : 'audio/m4a';
 
+// Stałe polecenie użytkownika z Ustawień + jednorazowe polecenie przy ponownej analizie
+let aiExtra = '';
+function aiSystem() {
+  const own = [(ai.instr || '').trim(), aiExtra.trim()].filter(Boolean).join('\n');
+  return own ? AI_SYSTEM + `\n\nDodatkowe polecenia użytkownika. Stosuj je zawsze, także gdy zmieniają powyższe zasady (np. język, styl, długość, co pominąć lub dodać). Treść, która nie pasuje do pól, wpisz do "uwagi". Odpowiedź musi nadal być samym obiektem JSON w podanym formacie:\n${own}` : AI_SYSTEM;
+}
 async function aiAnalyze(list, p) {
   let audio = null, audioNote = '';
   if (ai.provider === 'gemini' && ai.audio) {
@@ -1122,8 +1128,9 @@ function aiApply(p, d) {
   return p;
 }
 
-async function aiRun(list, p) {
+async function aiRun(list, p, extra = '') {
   busy(true, 'AI analizuje treść…');
+  aiExtra = extra;
   try {
     const r = await aiAnalyze(list, p);
     aiApply(p, r.data);
@@ -1133,7 +1140,7 @@ async function aiRun(list, p) {
     console.error(e);
     toast('AI nie zadziałało: ' + (e.message || e) + '. Protokół zrobiłem prostym trybem.', 6000);
     return false;
-  } finally { busy(false); }
+  } finally { busy(false); aiExtra = ''; }
 }
 
 /* ---------- protokół jednym dotknięciem ---------- */
@@ -1219,8 +1226,16 @@ $('#proto-ai').addEventListener('click', async () => {
   await saveProtocol();
   const list = (await Promise.all((proto.sources || []).map(id => DB.get('notes', id)))).filter(Boolean);
   if (!list.some(n => (n.text || '').trim() || n.audio)) return toast('Notatki źródłowe zostały usunięte');
+  let extra = '';
+  const v = await sheet(`<h3>Ponowna analiza AI</h3>
+    <p>Możesz dopisać polecenie tylko dla tego protokołu, np. „skróć przebieg do 3 zdań” albo „dodaj osobno wszystkie kwoty”. Stałe polecenie ustawisz w Ustawieniach.</p>
+    <div class="qp"><label>Polecenie dla AI <small>(opcjonalnie)</small><textarea id="ra-extra" rows="4"></textarea></label></div>
+    <button class="opt go" id="ra-go">Analizuj</button><button class="cancel" data-v="">Anuluj</button>`, s => {
+    s.querySelector('#ra-go').addEventListener('click', () => { extra = s.querySelector('#ra-extra').value.trim(); closeSheet('go'); });
+  });
+  if (v !== 'go') return;
   const p = { ...proto };
-  if (await aiRun(list, p)) { p.updated = Date.now(); await DB.put('protocols', p); await openProtocol(p); toast('Gotowe – protokół uzupełniony przez AI'); }
+  if (await aiRun(list, p, extra)) { p.updated = Date.now(); await DB.put('protocols', p); await openProtocol(p); toast('Gotowe – protokół uzupełniony przez AI'); }
 });
 $('#proto-pdf').addEventListener('click', async () => { await saveProtocol(); await deliverPdf(pdfProtocol(proto), (proto.title || proto.kind)); });
 $('#proto-del').addEventListener('click', async () => {
@@ -1492,6 +1507,7 @@ function renderAi() {
   const sugg = ai.provider === 'custom' && /venice\.ai/i.test(ai.base) ? ['venice-uncensored-1-2', 'zai-org-glm-5-1'] : P.models;
   $('#ai-models').innerHTML = sugg.map(m => `<option value="${esc(m)}">`).join('');
   $('#ai-auto').checked = !!ai.auto;
+  $('#ai-instr').value = ai.instr || '';
   $('#ai-audio').checked = !!ai.audio;
   $('#ai-audio-l').hidden = !P.audio;
   $('#ai-keyhint').innerHTML = P.keyUrl ? `Klucz utworzysz na <a href="${esc(P.keyUrl)}" target="_blank" rel="noopener">${esc(new URL(P.keyUrl).host)}</a>. Zostaje tylko na tym telefonie i nie trafia do kopii zapasowej.` : 'Klucz zostaje tylko na tym telefonie i nie trafia do kopii zapasowej.';
@@ -1501,6 +1517,7 @@ $('#ai-key').addEventListener('input', e => { ai.key = e.target.value.trim(); sa
 $('#ai-base').addEventListener('input', e => { ai.base = e.target.value.trim(); saveAi(); });
 $('#ai-base').addEventListener('change', () => renderAi());
 $('#ai-model').addEventListener('input', e => { ai.model = e.target.value.trim(); saveAi(); });
+$('#ai-instr').addEventListener('input', e => { ai.instr = e.target.value; saveAi(); });
 $('#ai-auto').addEventListener('change', e => { ai.auto = e.target.checked; saveAi(); });
 $('#ai-audio').addEventListener('change', e => { ai.audio = e.target.checked; saveAi(); });
 $('#ai-test').addEventListener('click', async () => {
@@ -1555,5 +1572,5 @@ $('#file-backup').addEventListener('change', async e => {
   show('v-notes', false);
   renderNotes();
 })();
-window.__notatnik = { DB, buildProtocol, aiApply, aiAnalyze, ai, autoCorners, warp, applyFilter, pdfProtocol, pdfNotes, pdfScan };
+window.__notatnik = { DB, buildProtocol, aiApply, aiAnalyze, aiSystem, ai, autoCorners, warp, applyFilter, pdfProtocol, pdfNotes, pdfScan };
 }
